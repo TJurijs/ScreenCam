@@ -6,6 +6,7 @@ namespace present {
 // not the live picture. Annotations belong to this share only.
 struct Controls {
     State state;
+    std::shared_ptr<const Raster> pointer;
     View target{}, from{};
     ULONGLONG transition=0, pulse=0;
     bool left=false, right=false, dragging=false, inkChanged=false;
@@ -25,7 +26,7 @@ struct Controls {
     }
     void highlight(bool on, Point at) {
         if (on) state.cursor = at;
-        state.radius = on ? 16.f*state.dpi : 0;
+        state.arrow = on ? pointer : nullptr;
     }
     void clear() {
         strokes.clear();

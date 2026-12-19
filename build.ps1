@@ -45,7 +45,7 @@ switch ($Target) {
     'frames-test'  { Invoke-ScreenCamBuild FramesTest.exe @('shared/test.cpp','shared/frames.cpp') }
     'gesture-test' { Invoke-ScreenCamBuild GestureTest.exe @('present/test.cpp','present/gestures.cpp','capture/capture.cpp','shared/frames.cpp') @() @('/DSCREENCAM_TEST') }
     'tray-test'    { Invoke-ScreenCamBuild TrayTest.exe @('tray/test.cpp','tray/tray.cpp','present/gestures.cpp','app/app.rc') @() @('/DSCREENCAM_TEST') }
-    'capture-test' { Invoke-ScreenCamBuild CaptureTest.exe @('capture/test.cpp','capture/capture.cpp','shared/frames.cpp') }
+    'capture-test' { Invoke-ScreenCamBuild CaptureTest.exe @('capture/test.cpp','capture/capture.cpp','shared/frames.cpp') @() @('/DSCREENCAM_CAPTURE_TEST') }
     'camera-test'  { Invoke-ScreenCamBuild CameraTest.exe @('camera/test.cpp','shared/frames.cpp') }
     'system-test'  { Invoke-ScreenCamBuild SystemTest.exe @('app/test.cpp','app/engine.cpp','capture/capture.cpp','shared/frames.cpp') }
     'msi' {

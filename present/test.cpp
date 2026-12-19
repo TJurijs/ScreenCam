@@ -46,8 +46,9 @@ bool logic() {
     c.width=640;c.height=360;
     VERIFY(!c.handle(WM_LBUTTONDOWN,false,{.3f,.3f},0,12));
     VERIFY(!c.left);
+    c.pointer=std::make_shared<present::Raster>();
     c.highlight(true,{.25f,.2f});
-    VERIFY(c.state.radius>0);
+    VERIFY(c.state.arrow && c.state.cursor.x==.25f);
     VERIFY(c.handle(WM_MOUSEWHEEL,true,{1,0},WHEEL_DELTA*20,20));
     c.advance(200);
     VERIFY(c.state.crop.span>=1.f/6 && c.state.crop.y==0);
@@ -55,7 +56,7 @@ bool logic() {
     auto hold=c.state.crop;
     c.highlight(false,{});
     c.advance(700);
-    VERIFY(c.state.radius==0 && c.state.crop==hold);
+    VERIFY(!c.state.arrow && c.state.crop==hold);
     VERIFY(c.handle(WM_LBUTTONDOWN,true,{.9f,.1f},0,701));
     VERIFY(c.handle(WM_LBUTTONUP,true,{.9f,.1f},0,702));
     VERIFY(c.state.ripple==0 && !c.inkChanged);
@@ -120,15 +121,27 @@ bool run(HWND wnd,bool uhd) {
     VERIFY(until([&]{return frame() && *std::max_element(
             pixels.begin()+h/2*w+w/4, pixels.begin()+h/2*w+2*w/5)>85;},480));
     VERIFY(until([&]{return gestures.scene.read().ripple<0;}));
+    VERIFY(gestures.testAction(WM_SETCURSOR,.25f,.5f));
+    auto pointer=gestures.scene.read();
+    VERIFY(pointer.arrow && pointer.cursor==pointer.click);
     gestures.stop();
-    present::State spotlight;
-    spotlight.cursor={.25f,.5f};
-    spotlight.radius=16;
-    gestures.scene.update(spotlight);
-    VERIFY(until([&]{return frame() && y(w/4)>35 && y(w/4+w/40)>120;}));
+    // Sample the arrow on the dark half of the source. Its tip must land
+    // at the click, with no halo above or to the left, even inside a crop.
+    auto arrowAt=[&](UINT x,UINT yPos) {
+        auto pixel=[&](int dx,int dy){return pixels[(yPos+dy)*w+x+dx];};
+        int d=int(h/1080);
+        return frame() && pixel(-2*d,4*d)<24 && pixel(3*d,-2*d)<24 &&
+               pixel(d,2*d)>26 && pixel(10*d,18*d)>150 && pixel(36*d,16*d)<24;
+    };
+    gestures.scene.update(pointer);
+    VERIFY(until([&]{return arrowAt(w/4,h/2);}));
+    pointer.crop={.0625f,.125f,.5f};
+    gestures.scene.update(pointer);
+    VERIFY(until([&]{return arrowAt(3*w/8,3*h/4);}));
     gestures.scene.update({});
-    VERIFY(until([&]{return frame() && y(w/4)<24 && y(w/4+w/40)<24;}));
-    puts("Zoom, local frame, ink, Esc, clear, ripple and cursor passed");
+    VERIFY(until([&]{return frame() && y(w*3/4)>230 &&
+        pixels[(3*h/4+18*h/1080)*w+3*w/8+10*h/1080]<24;}));
+    puts("Zoom, local frame, ink, Esc, clear, ripple and arrow hotspot passed");
     return true;
 }
 }
@@ -145,9 +158,9 @@ int main() {
     cls.lpfnWndProc=paint;
     cls.lpszClassName=L"ScreenCamGesturesTest";
     RegisterClassW(&cls);
-    HWND wnd=CreateWindowExW(WS_EX_TOOLWINDOW,cls.lpszClassName,L"ScreenCam gesture check",WS_POPUP,
+    HWND wnd=CreateWindowExW(WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE,cls.lpszClassName,L"ScreenCam gesture check",WS_POPUP,
         20,20,640,360,nullptr,nullptr,cls.hInstance,nullptr);
-    ShowWindow(wnd,SW_SHOWNORMAL);
+    ShowWindow(wnd,SW_SHOWNOACTIVATE);
     UpdateWindow(wnd);
     bool ok=wnd && run(wnd,false) && run(wnd,true);
     DestroyWindow(wnd);

@@ -8,6 +8,11 @@
 #include "../present/scene.h"
 #include <algorithm>
 #include <chrono>
+#include <cstdio>
+#ifdef SCREENCAM_CAPTURE_TEST
+#include <atomic>
+extern std::atomic<bool> failNextResize;
+#endif
 #include <thread>
 #include <d3d11_4.h>
 #include <windows.graphics.capture.interop.h>
@@ -52,8 +57,8 @@ struct Converter {
     UINT kWidth = 0, kHeight = 0;
     SizeInt32 sourceSize{};
     float rect[4]{};
-    std::shared_ptr<const present::Ink> renderedInk;
-    com_ptr<ID3D11ShaderResourceView> input, marks;
+    std::shared_ptr<const present::Raster> renderedInk, renderedArrow;
+    com_ptr<ID3D11ShaderResourceView> input, marks, arrow;
     com_ptr<ID3D11Device> device;
     com_ptr<ID3D11DeviceContext> context;
     com_ptr<ID3D11Texture2D> packed, readback, scratch;
@@ -129,14 +134,14 @@ struct Converter {
 
     // Keep an owned GPU copy for annotation, zoom and ripple updates when
     // Windows stops producing frames for a static document.
-    void remember(Direct3D11CaptureFrame const& frame) {
+    bool remember(Direct3D11CaptureFrame const& frame) {
         com_ptr<ID3D11Texture2D> source;
         auto access = frame.Surface().as<IDirect3DDxgiInterfaceAccess>();
         check_hresult(access->GetInterface(__uuidof(ID3D11Texture2D), source.put_void()));
         D3D11_TEXTURE2D_DESC desc{};
         source->GetDesc(&desc);
         if (desc.Width < UINT(sourceSize.Width) || desc.Height < UINT(sourceSize.Height))
-            winrt::throw_hresult(E_UNEXPECTED);
+            return false;
         if (!scratch) {
             desc.Width = sourceSize.Width;
             desc.Height = sourceSize.Height;
@@ -148,37 +153,48 @@ struct Converter {
         }
         D3D11_BOX area{0,0,0,UINT(sourceSize.Width),UINT(sourceSize.Height),1};
         context->CopySubresourceRegion(scratch.get(),0,0,0,0,source.get(),0,&area);
+        return true;
+    }
+
+    void upload(const present::Raster& raster, com_ptr<ID3D11ShaderResourceView>& view) {
+        D3D11_TEXTURE2D_DESC desc{};
+        desc.Width = raster.width;
+        desc.Height = raster.height;
+        desc.MipLevels = desc.ArraySize = desc.SampleDesc.Count = 1;
+        desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        desc.Usage = D3D11_USAGE_IMMUTABLE;
+        desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        D3D11_SUBRESOURCE_DATA data{raster.premultiplied.data(), desc.Width*4, 0};
+        com_ptr<ID3D11Texture2D> texture;
+        check_hresult(device->CreateTexture2D(&desc, &data, texture.put()));
+        check_hresult(device->CreateShaderResourceView(texture.get(), nullptr, view.put()));
     }
 
     void convert(const present::State& s) {
         if (renderedInk != s.ink) {
             marks = nullptr;
             renderedInk = s.ink;
-            if (s.ink) {
-                D3D11_TEXTURE2D_DESC desc{};
-                desc.Width = s.ink->width;
-                desc.Height = s.ink->height;
-                desc.MipLevels = desc.ArraySize = desc.SampleDesc.Count = 1;
-                desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
-                desc.Usage = D3D11_USAGE_IMMUTABLE;
-                desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-                D3D11_SUBRESOURCE_DATA data{s.ink->premultiplied.data(), desc.Width*4, 0};
-                com_ptr<ID3D11Texture2D> texture;
-                check_hresult(device->CreateTexture2D(&desc, &data, texture.put()));
-                check_hresult(device->CreateShaderResourceView(texture.get(), nullptr, marks.put()));
-            }
+            if (s.ink) upload(*s.ink, marks);
         }
+        if (s.arrow && renderedArrow != s.arrow) {
+            arrow = nullptr;
+            renderedArrow = s.arrow;
+            upload(*s.arrow, arrow);
+        }
+        float scale = rect[3] / (s.crop.span * sourceSize.Height);
+        float arrowSize = s.arrow ? std::clamp(present::arrowExtent * s.dpi * scale,
+                                               .032f*kHeight, .075f*kHeight) : 0.f;
         const float params[20] = {rect[0],rect[1],rect[2],rect[3],
             s.crop.x,s.crop.y,s.crop.span,s.ink ? 1.f : 0.f,
             float(sourceSize.Width),float(sourceSize.Height),float(kWidth),float(kHeight),
-            s.cursor.x,s.cursor.y,s.radius,s.dpi,
+            s.cursor.x,s.cursor.y,arrowSize,s.dpi,
             s.click.x,s.click.y,s.ripple,0};
         context->UpdateSubresource(layout.get(), 0, nullptr, params, 0, 0);
-        ID3D11ShaderResourceView* views[] = {input.get(), marks.get()};
-        context->CSSetShaderResources(0, 2, views);
+        ID3D11ShaderResourceView* views[] = {input.get(), marks.get(), arrow.get()};
+        context->CSSetShaderResources(0, 3, views);
         context->Dispatch((kWidth / 4 + 7) / 8, (kHeight / 2 + 7) / 8, 1);
-        views[0] = views[1] = nullptr;
-        context->CSSetShaderResources(0, 2, views);
+        views[0] = views[1] = views[2] = nullptr;
+        context->CSSetShaderResources(0, 3, views);
         context->CopyResource(readback.get(), packed.get());
     }
 
@@ -207,6 +223,8 @@ struct ScreenCapture::Impl {
     GraphicsCaptureSession session{nullptr};
     winrt::event_token onFrame{}, onClosed{};
     std::thread worker;
+    bool customCursor = false;
+    const char* stage = "start";
 
     Impl(HWND hwnd, FrameWriter& frames, present::Scene* state)
         : window(hwnd), writer(frames), scene(state) {}
@@ -238,8 +256,10 @@ struct ScreenCapture::Impl {
                 run();
             } catch (...) {
                 HRESULT hr = winrt::to_hresult();
-                if (WaitForSingleObject(signals->stop.get(), 0) != WAIT_OBJECT_0)
+                if (WaitForSingleObject(signals->stop.get(), 0) != WAIT_OBJECT_0) {
+                    if (hr != kWindowGone) diagnostic(hr, 0);
                     PostMessageW(notify, failureMessage, static_cast<WPARAM>(hr), 0);
+                }
             }
             if (initialized) winrt::uninit_apartment();
         });
@@ -251,6 +271,7 @@ struct ScreenCapture::Impl {
             SetEvent(events->ready.get());
         });
         session = pool.CreateCaptureSession(item);
+        customCursor = false;
         // On a 144 Hz display, a strict 16.7 ms capture interval can snap to
         // every third refresh (48 fps). Pace the output ourselves instead.
         if (auto pacing = session.try_as<IGraphicsCaptureSession5>()) {
@@ -269,11 +290,72 @@ struct ScreenCapture::Impl {
         pool = nullptr;
     }
 
+    enum class Input { empty, resized, clipped, ready };
+
+    Input acquire() {
+        stage = "dequeue";
+        auto frame = pool.TryGetNextFrame();
+        if (!frame) return Input::empty;
+        if (auto latest = pool.TryGetNextFrame()) {
+            frame.Close();
+            frame = std::move(latest);
+        }
+        stage = "surface";
+        const auto actual = frame.ContentSize();
+        if (actual.Width <= 0 || actual.Height <= 0) winrt::throw_hresult(kWindowGone);
+        bool resized = actual.Width != size.Width || actual.Height != size.Height;
+        if (!resized && converter.remember(frame)) {
+            frame.Close();
+            return Input::ready;
+        }
+        // During a snap even a frame with the expected ContentSize can
+        // still have a smaller backing texture. Never sample past its edge.
+        frame.Close();
+        frame = nullptr;
+        size = actual;
+        converter.resize(size);
+        stage = "resize";
+#ifdef SCREENCAM_CAPTURE_TEST
+        if (failNextResize.exchange(false)) winrt::throw_hresult(E_UNEXPECTED);
+#endif
+        pool.Recreate(runtimeDevice, kFormat, kBuffers, size);
+        return resized ? Input::resized : Input::clipped;
+    }
+
+    // Record only the most recent unexpected capture problem. No window
+    // names, input events, image data or continuous logging.
+    void diagnostic(HRESULT hr, unsigned retry) const noexcept {
+#ifdef SCREENCAM_CAPTURE_TEST
+        std::printf("Capture %s 0x%08lX, retry %u\n", stage, hr, retry);
+#else
+        wchar_t path[MAX_PATH]{};
+        DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", path, MAX_PATH);
+        if (!n || n > MAX_PATH-32) return;
+        wcscat_s(path,L"\\ScreenCam");
+        if (!CreateDirectoryW(path,nullptr) && GetLastError()!=ERROR_ALREADY_EXISTS) return;
+        wcscat_s(path,L"\\capture.log");
+        HANDLE file = CreateFileW(path, GENERIC_WRITE, FILE_SHARE_READ, nullptr,
+                                      CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (file == INVALID_HANDLE_VALUE) return;
+        SYSTEMTIME t{};
+        GetLocalTime(&t);
+        char line[192]{};
+        int length = sprintf_s(line, "%04u-%02u-%02u %02u:%02u:%02u %s %dx%d %s 0x%08lX retry=%u\r\n",
+            t.wYear,t.wMonth,t.wDay,t.wHour,t.wMinute,t.wSecond,window ? "window" : "display",
+            size.Width,size.Height,stage,hr,retry);
+        DWORD written{};
+        if (length>0) WriteFile(file,line,length,&written,nullptr);
+        CloseHandle(file);
+#endif
+    }
+
     void run() {
         const auto interval = std::chrono::nanoseconds(1'000'000'000 / writer.profile().fps);
         auto next = Clock::now();
         auto deadline = next + std::chrono::seconds(5);
-        bool resized = false;
+        auto refresh = Clock::time_point::max();
+        unsigned retries = 0;
+        stage = "wait";
         winrt::handle timer{CreateWaitableTimerExW(nullptr, nullptr,
             CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS)};
         check_bool(bool(timer));
@@ -290,7 +372,7 @@ struct ScreenCapture::Impl {
             checkWindow(window);
             if (Clock::now() > deadline)
                 winrt::throw_hresult(HRESULT_FROM_WIN32(ERROR_TIMEOUT));
-            if (result == WAIT_TIMEOUT && !resized) continue;
+            if (result == WAIT_TIMEOUT && Clock::now() < refresh) continue;
 
             // Coalesce high refresh rate inputs without dropping the final
             // change on a static screen. Never delay Stop to wait for a frame.
@@ -304,49 +386,68 @@ struct ScreenCapture::Impl {
                 if (timerResult == WAIT_FAILED) winrt::throw_last_error();
                 if (timerResult != WAIT_OBJECT_0 + 2) continue;
             }
-            auto frame = pool.TryGetNextFrame();
-            if (!frame && resized && result == WAIT_TIMEOUT) {
-                // Recreate may discard the last update of a now-static
-                // window. Restart once to request an initial full frame.
-                closePool();
-                startPool();
-                resized = false;
-                continue;
-            }
-            if (!frame) {
-                if (scene && converter.input && result == WAIT_OBJECT_0 + 3) {
-                    next = Clock::now() + interval;
-                    converter.convert(scene->read());
-                    converter.publish(writer);
+            auto state = scene ? scene->read() : present::State{};
+            Input input;
+            try {
+                // A window may outgrow its pool during an animated snap. Only
+                // restart capture for that same item, never the camera or IPC.
+                if (!pool) {
+                    checkWindow(window);
+                    stage = "restart";
+                    startPool();
                 }
+                if (bool(state.arrow) != customCursor) {
+                    stage = "cursor";
+                    session.IsCursorCaptureEnabled(!state.arrow);
+                    customCursor = bool(state.arrow);
+                }
+                input = acquire();
+            } catch (const winrt::hresult_error& e) {
+                if (!window || e.code() != E_UNEXPECTED || retries >= 3) throw;
+                checkWindow(window);
+                check_hresult(converter.device->GetDeviceRemovedReason());
+                diagnostic(E_UNEXPECTED, ++retries);
+                closePool();
+                refresh = Clock::time_point::max();
+                // Stop and item.Closed interrupt backoff. Cap both the number
+                // of retries and the total time without a complete picture.
+                deadline = std::min(deadline, Clock::now() + std::chrono::seconds(5));
+                next = Clock::now() + std::chrono::milliseconds(60 * retries);
+                SetEvent(signals->ready.get());
                 continue;
             }
-            if (auto latest = pool.TryGetNextFrame()) {
-                frame.Close();
-                frame = std::move(latest);
-            }
-            const auto actual = frame.ContentSize();
-            if (actual.Width <= 0 || actual.Height <= 0) winrt::throw_hresult(kWindowGone);
-            if (actual.Width != size.Width || actual.Height != size.Height) {
-                // A resize frame may contain clipped or uninitialized pixels.
-                // Return it to the pool without sampling it.
-                frame.Close();
-                frame = nullptr;
-                size = actual;
-                converter.resize(size);
-                pool.Recreate(runtimeDevice, kFormat, kBuffers, size);
-                resized = true;
-                deadline = Clock::now() + std::chrono::seconds(5);
+            stage = "wait";
+            if (input == Input::resized || input == Input::clipped) {
+                // Coalesce intermediate snap sizes. Leave the last complete
+                // picture in the channel while Windows replaces the buffers.
+                next = Clock::now() + std::chrono::milliseconds(60);
+                refresh = next + std::chrono::milliseconds(200);
+                // A long drag can legitimately keep changing sizes. Repeated
+                // clipped surfaces at an unchanged size still time out.
+                const auto limit = next + std::chrono::seconds(5);
+                deadline = input == Input::resized && !retries ? limit : std::min(deadline, limit);
                 continue;
             }
-            // Correct small timer overruns without bursting after idle time.
+            if (input == Input::empty) {
+                if (Clock::now() >= refresh) {
+                    // Recreate may discard a static window's last update.
+                    // Ask once for an initial frame, even if gestures continue.
+                    checkWindow(window);
+                    closePool();
+                    refresh = Clock::time_point::max();
+                    SetEvent(signals->ready.get());
+                    continue;
+                }
+                if (!scene || !converter.input || result != WAIT_OBJECT_0 + 3) continue;
+            } else {
+                retries = 0;
+                refresh = deadline = Clock::time_point::max();
+            }
             next = std::max(next, Clock::now() - std::chrono::milliseconds(1)) + interval;
-            converter.remember(frame);
-            frame.Close();
-            converter.convert(scene ? scene->read() : present::State{});
+            stage = "publish";
+            converter.convert(state);
             converter.publish(writer);
-            resized = false;
-            deadline = Clock::time_point::max();
+            stage = "wait";
         }
     }
 

@@ -3,6 +3,7 @@
 // hardware without native NV12 UAV or RGB-to-NV12 video processor support.
 Texture2D<float4> image : register(t0);
 Texture2D<float4> strokes : register(t1);
+Texture2D<float4> arrow : register(t2);
 SamplerState linearClamp : register(s0);
 RWTexture2D<uint> nv12 : register(u0);
 
@@ -15,7 +16,7 @@ cbuffer Layout : register(b0) {
     float2 sourceSize;
     float2 outputSize;
     float2 pointer;
-    float radius;
+    float arrowSize;
     float dpi;
     float2 click;
     float ripple;
@@ -31,21 +32,21 @@ float3 colorAt(float2 pixel) {
         float4 ink = strokes.SampleLevel(linearClamp, uv, 0);
         col = ink.rgb + col * (1.0 - ink.a);
     }
-    // Keep the viewport border local. Only the spotlight, pulse and
-    // premultiplied ink layer are part of the virtual camera picture.
-    float aa = max(.5, sourceSize.x * span / fitSize.x);
-    if (radius > 0) {
-        float r = length((uv-pointer)*sourceSize);
-        float ring = abs(r-radius);
-        col = lerp(col, float3(1,.82,.16), .24*saturate((radius-r)/aa));
-        col = lerp(col, float3(.1,.07,.02), .72*saturate((2.3*dpi-ring)/aa+.5));
-        col = lerp(col, float3(1,.85,.25), saturate((1.35*dpi-ring)/aa+.5));
-    }
     if (ripple >= 0) {
+        float aa = max(.5, sourceSize.x * span / fitSize.x);
         float r = length((uv-click)*sourceSize);
         float edge = abs(r-(9+43*ripple)*dpi);
         col = lerp(col, float3(.05,.12,.1), .65*(1-ripple)*saturate((4*dpi-edge)/aa+.5));
         col = lerp(col, float3(.34,1,.82), (1-ripple)*saturate((2.8*dpi-edge)/aa+.5));
+    }
+    // Measure from the hotspot in output pixels. Zoom moves the tip with
+    // the underlying content, without enlarging the arrow indefinitely.
+    if (arrowSize > 0) {
+        float2 delta = (uv - pointer) * fitSize / span;
+        if (all(delta >= 0) && all(delta < arrowSize)) {
+            float4 cursor = arrow.SampleLevel(linearClamp, delta / arrowSize, 0);
+            col = cursor.rgb + col * (1.0 - cursor.a);
+        }
     }
     return col;
 }

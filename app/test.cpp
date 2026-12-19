@@ -16,11 +16,22 @@
 using Microsoft::WRL::ComPtr;
 static COLORREF color;
 constexpr UINT failureMessage = WM_APP + 33;
+constexpr UINT snapMessage = WM_APP + 34;
 
 #define CHECK(x) do { HRESULT _hr = (x); if (FAILED(_hr)) { \
     printf("0x%08lX at %s\n", _hr, #x); return _hr; } } while (0)
 
 static LRESULT CALLBACK Paint(HWND window, UINT msg, WPARAM w, LPARAM l) {
+    if (msg == snapMessage) {
+        // Change shape and color while the reader stays on the same camera.
+        for (int step=1; step<=12; ++step) {
+            SetWindowPos(window,HWND_BOTTOM,0,0,640-30*step,200+30*step,SWP_NOACTIVATE);
+            if (step==12) color = w ? RGB(0,0,255) : RGB(255,0,0);
+            RedrawWindow(window,nullptr,nullptr,RDW_INVALIDATE|RDW_UPDATENOW);
+            Sleep(8);
+        }
+        return 0;
+    }
     if (msg == WM_PAINT) {
         PAINTSTRUCT ps;
         HDC dc = BeginPaint(window, &ps);
@@ -56,7 +67,7 @@ static HRESULT FindDevice(ComPtr<IMFActivate>& matching) {
     return S_OK;
 }
 
-static HRESULT CheckOutput(IMFMediaSource* source, bool blue, bool uhd) {
+static HRESULT CheckOutput(IMFMediaSource* source, HWND window, bool blue, bool uhd) {
     ComPtr<IMFSourceReader> reader;
     CHECK(MFCreateSourceReaderFromMediaSource(source, nullptr, &reader));
     const DWORD stream = MF_SOURCE_READER_FIRST_VIDEO_STREAM;
@@ -81,7 +92,8 @@ static HRESULT CheckOutput(IMFMediaSource* source, bool blue, bool uhd) {
     if (!selected) return MF_E_INVALIDMEDIATYPE;
     int good = 0;
     ULONGLONG start = 0;
-    for (unsigned i=0; i<150; ++i) {
+    bool snapped = false;
+    for (unsigned i=0; i<240; ++i) {
         ComPtr<IMFSample> sample;
         DWORD flags = 0;
         CHECK(reader->ReadSample(stream, 0, nullptr, &flags, nullptr, &sample));
@@ -94,22 +106,30 @@ static HRESULT CheckOutput(IMFMediaSource* source, bool blue, bool uhd) {
         CHECK(buffer->Lock(&data,nullptr,&bytes));
         if (bytes < w*h*3/2) {buffer->Unlock(); return MF_E_BUFFERTOOSMALL;}
         int y = data[h/2*w+w/2], u = data[h*5/4*w+w/2], v = data[h*5/4*w+w/2+1];
+        int side = data[h/2*w+32], top = data[32*w+w/2];
         CHECK(buffer->Unlock());
         if (i%30==0 || good==1) printf("Frame %u: YUV %d %d %d\n", i, y,u,v);
         if (abs(y-(blue?32:63))>5 || abs(u-(blue?240:102))>5 || abs(v-(blue?118:240))>5) {
             good = 0;
             continue;
         }
+        if (snapped) {
+            if (abs(side-16)>5 || abs(top-y)>5) continue;
+            puts("Verified new color and aspect ratio on the same camera after snap");
+            return S_OK;
+        }
         if (++good==1) start = GetTickCount64();
         if (good==61) {
             printf("Verified %s for 61 frames at %.1f fps\n", blue?"blue":"red", 60000./(GetTickCount64()-start));
-            return S_OK;
+            snapped = true;
+            blue = !blue;
+            if (!PostMessageW(window,snapMessage,blue,0)) return HRESULT_FROM_WIN32(GetLastError());
         }
     }
     return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
 }
 
-static HRESULT CheckDevice(bool blue,bool uhd) {
+static HRESULT CheckDevice(HWND window,bool blue,bool uhd) {
     ComPtr<IMFActivate> device;
     for (int i=0; i<30 && !device; ++i) {
         CHECK(FindDevice(device));
@@ -119,7 +139,7 @@ static HRESULT CheckDevice(bool blue,bool uhd) {
     puts("ScreenCam enumerated, opening source");
     ComPtr<IMFMediaSource> source;
     CHECK(device->ActivateObject(IID_PPV_ARGS(&source)));
-    auto hr = CheckOutput(source.Get(), blue,uhd);
+    auto hr = CheckOutput(source.Get(),window,blue,uhd);
     device->ShutdownObject();
     return hr;
 }
@@ -131,13 +151,14 @@ static HRESULT Run(HWND window) {
     if (existing) return HRESULT_FROM_WIN32(ERROR_BUSY);
     for (int i=0; i<3; ++i) {
         color = i==1 ? RGB(0,0,255) : RGB(255,0,0);
+        SetWindowPos(window,HWND_BOTTOM,24,24,320,180,SWP_NOACTIVATE);
         InvalidateRect(window, nullptr, TRUE);
         UpdateWindow(window);
         printf("Starting session %d\n",i+1);
         CHECK(engine.Start(window, nullptr, window, failureMessage,i==1));
-        auto test = std::async(std::launch::async, [i]() -> HRESULT {
+        auto test = std::async(std::launch::async, [window,i]() -> HRESULT {
             CHECK(CoInitializeEx(nullptr,COINIT_MULTITHREADED));
-            HRESULT hr = CheckDevice(i==1,i==1);
+            HRESULT hr = CheckDevice(window,i==1,i==1);
             CoUninitialize();
             return hr;
         });

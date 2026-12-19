@@ -4,10 +4,13 @@
 #include "../shared/frames.h"
 #include <winrt/base.h>
 #include <chrono>
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <vector>
+
+std::atomic<bool> failNextResize{false};
 
 namespace {
 constexpr UINT kFailed = WM_APP + 10;
@@ -97,7 +100,29 @@ void measure(HWND window, FrameReader& reader) {
     std::printf("%d distinct 1080p frames in %.2fs (%.1f fps)\n", changed, seconds, changed / seconds);
 }
 
-int run(bool motion) {
+// Mimic a snap animation with a burst of intermediate sizes followed by
+// a static window. Only touch our own window, without sending any keys.
+bool snap(HWND window, FrameReader& reader) {
+    for (int pass = 0; pass < 10; ++pass) {
+        bool narrow = pass % 2 == 0;
+        for (int step = 1; step <= 16; ++step) {
+            int t = narrow ? step : 16 - step;
+            int w = 960 - 36*t, h = 300 + 29*t;
+            if (!SetWindowPos(window, HWND_BOTTOM, (pass & 2) ? GetSystemMetrics(SM_CXSCREEN)-w : 0,
+                              0, w, h, SWP_NOACTIVATE)) winrt::throw_last_error();
+            if (step == 16) fill = narrow ? RGB(255,0,0) : RGB(0,0,255);
+            RedrawWindow(window, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW);
+            GdiFlush();
+            Sleep(pass % 3 == 0 ? 8 : pass % 3 == 1 ? 3 : 12);
+        }
+        std::printf("Snap %d: ", pass + 1);
+        if (!(narrow ? checkFrame(reader, 63, 102, 240, true)
+                     : checkFrame(reader, 32, 240, 118, false))) return false;
+    }
+    return true;
+}
+
+int run(bool motion, bool resize) {
     WNDCLASSW cls{};
     cls.lpfnWndProc = WindowProc;
     cls.hInstance = GetModuleHandleW(nullptr);
@@ -121,12 +146,15 @@ int run(bool motion) {
     winrt::check_hresult(capture.Start(window, nullptr, writer, window, kFailed));
     if (!checkFrame(reader, 63, 102, 240, true)) return 2;
 
+    // Force the transient HRESULT once, then stress real resizes unaided.
+    failNextResize = resize;
     fill = RGB(0, 0, 255);
     SetWindowPos(window, nullptr, 0, 0, 320, 100, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
     InvalidateRect(window, nullptr, FALSE);
     UpdateWindow(window);
     if (!checkFrame(reader, 32, 240, 118, false)) return 3;
     if (motion) measure(window, reader);
+    if (resize && (failNextResize || !snap(window, reader))) return 6;
 
     ShowWindow(window, SW_HIDE);
     bool hidden = waitFor([] { return failure == HRESULT_FROM_WIN32(ERROR_INVALID_WINDOW_HANDLE); });
@@ -141,7 +169,8 @@ int main(int argc, char** argv) {
     try {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         winrt::init_apartment(winrt::apartment_type::single_threaded);
-        int result = run(argc == 2 && std::strcmp(argv[1], "--motion") == 0);
+        int result = run(argc == 2 && std::strcmp(argv[1], "--motion") == 0,
+                         argc == 2 && std::strcmp(argv[1], "--snap") == 0);
         winrt::uninit_apartment();
         std::printf("Capture test result %d\n", result);
         return result;

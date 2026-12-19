@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
-  <Product Id="{0EF68387-1D14-42B9-8997-851B7E60DABE}" Name="ScreenCam" Language="1033" Version="0.2.0"
+  <Product Id="{8088F69B-F20E-41CD-9969-4B1827DD963E}" Name="ScreenCam" Language="1033" Version="0.2.1"
            Manufacturer="ScreenCam" UpgradeCode="{17C6785E-DB60-4E2D-8F51-6DBB5D06C7D8}">
     <Package InstallerVersion="500" Compressed="yes" InstallScope="perMachine"
              InstallPrivileges="elevated" Platform="x64" />

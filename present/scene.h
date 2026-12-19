@@ -30,17 +30,17 @@ struct View {
         return {x+(other.x-x)*t, y+(other.y-y)*t, span+(other.span-span)*t};
     }
 };
-struct Ink {
+inline constexpr int arrowExtent = 40; // DIPs, with the click point at (0,0).
+struct Raster {
     UINT width, height;
     std::vector<DWORD> premultiplied;
 };
 struct State {
     View crop{};
     Point cursor{}, click{};
-    float radius = 0;    // Source pixels, zero when released.
     float ripple = -1;   // Lifetime from 0 to 1, negative when inactive.
     float dpi = 1;
-    std::shared_ptr<const Ink> ink;
+    std::shared_ptr<const Raster> ink, arrow;
     bool operator==(const State&) const = default;
 };
 class Scene {

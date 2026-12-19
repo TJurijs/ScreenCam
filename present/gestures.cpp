@@ -14,6 +14,28 @@ int rounded(float n) { return static_cast<int>(std::lround(n)); }
 bool down(int key) { return (GetAsyncKeyState(key) & 0x8000) != 0; }
 bool chord() { return down(VK_LCONTROL) && down(VK_LMENU) && !down(VK_RMENU); }
 
+// Both the local layer and the camera use the same supersampled silhouette.
+// Inset the gold fill so the dark outside tip starts exactly on the hotspot.
+std::shared_ptr<const Raster> makeArrow() {
+    constexpr int scale=4, side=arrowExtent*scale;
+    auto arrow=std::make_shared<Raster>();
+    arrow->width=arrow->height=side;
+    arrow->premultiplied.resize(side*side);
+    Bitmap bitmap(side,side,side*4,PixelFormat32bppPARGB,
+                  reinterpret_cast<BYTE*>(arrow->premultiplied.data()));
+    Graphics g(&bitmap);
+    g.SetSmoothingMode(SmoothingModeAntiAlias);
+    g.SetPixelOffsetMode(PixelOffsetModeHalf);
+    g.ScaleTransform(scale,scale);
+    const PointF outer[]={{0,0},{30,23},{18,23},{25,36},{16,40},{10,26},{2,35}};
+    const PointF inner[]={{2.3f,4.3f},{24,21},{14.7f,21},{22.2f,35},{17,37.3f},
+                          {10.6f,22.3f},{3.7f,30}};
+    SolidBrush rim(Color(255,24,27,34)), gold(Color(255,255,217,64));
+    g.FillPolygon(&rim,outer,7);
+    g.FillPolygon(&gold,inner,7);
+    return arrow;
+}
+
 // The desktop overlays receive no pointer input and never take focus.
 // Only show them if Windows accepts the capture exclusion flag.
 class Layer {
@@ -74,7 +96,21 @@ public:
         if (UpdateLayeredWindow(hwnd,nullptr,&p,&size,dc,&zero,0,&blend,ULW_ALPHA) &&
             !IsWindowVisible(hwnd)) ShowWindow(hwnd,SW_SHOWNOACTIVATE);
     }
-    void circle(int x, int y, float radius, float dpi, float opacity, bool pulse) {
+    void arrow(POINT tip, const Raster& image, float dpi) {
+        int side=rounded(arrowExtent*dpi);
+        if (w!=side) {
+            if (!prepare(side,side)) return;
+            Bitmap src(image.width,image.height,image.width*4,PixelFormat32bppPARGB,
+                       reinterpret_cast<BYTE*>(const_cast<DWORD*>(image.premultiplied.data())));
+            Bitmap dst(w,h,w*4,PixelFormat32bppPARGB,reinterpret_cast<BYTE*>(pixels));
+            Graphics g(&dst);
+            g.SetInterpolationMode(InterpolationModeHighQualityBicubic);
+            g.SetPixelOffsetMode(PixelOffsetModeHalf);
+            g.DrawImage(&src,0,0,w,h);
+        }
+        show(tip.x,tip.y);
+    }
+    void ripple(int x, int y, float radius, float dpi, float opacity) {
         int side=2*int(std::ceil(radius + 6*dpi));
         if (!prepare(side,side)) return;
         {
@@ -83,13 +119,8 @@ public:
             g.SetSmoothingMode(SmoothingModeAntiAlias);
             const float edge=side*.5f-radius;
             RectF area{edge,edge,radius*2,radius*2};
-            Pen outline(Color(BYTE(170*opacity),16,26,25), (pulse ? 8.f : 4.5f)*dpi);
-            Pen color(pulse ? Color(BYTE(255*opacity),87,255,210) : Color(255,255,217,64),
-                      (pulse ? 5.6f : 2.7f)*dpi);
-            if (!pulse) {
-                SolidBrush brush(Color(62,255,209,42));
-                g.FillEllipse(&brush,area);
-            }
+            Pen outline(Color(BYTE(170*opacity),16,26,25),8.f*dpi);
+            Pen color(Color(BYTE(255*opacity),87,255,210),5.6f*dpi);
             g.DrawEllipse(&outline,area);
             g.DrawEllipse(&color,area);
         }
@@ -104,7 +135,7 @@ void paintInk(Controls& c) {
     // large monitors. The exact same bitmap goes to the GPU and local pen.
     float scale = std::min({1.f,2560.f/c.width,1600.f/c.height});
     int w = std::max(1, rounded(c.width*scale)), h = std::max(1,rounded(c.height*scale));
-    auto ink = std::make_shared<Ink>();
+    auto ink = std::make_shared<Raster>();
     ink->width=w; ink->height=h;
     ink->premultiplied.resize(size_t(w)*h);
     {
@@ -143,7 +174,6 @@ struct Gestures::Active {
     bool zoomKeys=false, plainKey=false, chordKey=false, escapeDown=false;
     bool valid=false, redraw=true, lastVisible=false;
     Point prevPointer{-1,-1};
-    float prevRadius=0;
     Active(HWND window,HMONITOR monitor,HWND tray,Scene& shared)
         : source(window),panel(tray),display(monitor),scene(shared) {}
 
@@ -180,6 +210,7 @@ struct Gestures::Active {
             HRESULT hr=layer->create(this);
             if (FAILED(hr)) return hr;
         }
+        control.pointer=makeArrow();
         geometry();
         if (!SetTimer(canvas.hwnd,timerId,16,nullptr)) return E_FAIL;
         mouse=SetWindowsHookExW(WH_MOUSE_LL,intercept,cls.hInstance,0);
@@ -251,7 +282,9 @@ struct Gestures::Active {
             if (message==WM_MOUSEMOVE && !ctrl.left)
                 return CallNextHookEx(nullptr,code,message,l);
             const auto& data=*reinterpret_cast<const MSLLHOOKSTRUCT*>(l);
-            bool active=chord() && self->over(data.pt);
+            bool held=chord();
+            if (held && message!=WM_MOUSEMOVE) self->geometry();
+            bool active=held && self->over(data.pt);
             if (active || ctrl.left || ctrl.right) {
                 try {
                     bool eat=ctrl.handle(UINT(message),active,self->relative(data.pt),
@@ -312,8 +345,13 @@ struct Gestures::Active {
         }
         View previous=s.crop;
         control.advance(now);
-        bool show=valid && (!source || lit || GetForegroundWindow()==source ||
-                            GetForegroundWindow()==panel);
+        HWND foreground=GetForegroundWindow();
+#ifdef SCREENCAM_TEST
+        // Simulate presenting the test window without taking focus away
+        // from the user's current app.
+        foreground=source;
+#endif
+        bool show=valid && (!source || lit || foreground==source || foreground==panel);
         if (control.inkChanged) {paintInk(control);redraw=true;}
         if (s.crop!=previous || lastVisible!=show) redraw=true;
         lastVisible=show;
@@ -322,14 +360,12 @@ struct Gestures::Active {
             else canvas.hide();
             redraw=false;
         }
-        if (lit && (s.cursor!=prevPointer || s.radius!=prevRadius))
-            spot.circle(cursor.x,cursor.y,s.radius,s.dpi,1,false);
-        if (!lit && prevRadius>0) spot.hide();
-        prevPointer=s.cursor;
-        prevRadius=s.radius;
+        if (lit && s.cursor!=prevPointer) spot.arrow(cursor,*s.arrow,s.dpi);
+        if (!lit) spot.hide();
+        prevPointer=lit ? s.cursor : Point{-1,-1};
         if (show && s.ripple>=0)
-            pulse.circle(rect.left+rounded(s.click.x*control.width),rect.top+rounded(s.click.y*control.height),
-                         (9+43*s.ripple)*s.dpi,s.dpi,1-s.ripple,true);
+            pulse.ripple(rect.left+rounded(s.click.x*control.width),rect.top+rounded(s.click.y*control.height),
+                         (9+43*s.ripple)*s.dpi,s.dpi,1-s.ripple);
         else pulse.hide();
         scene.update(s);
     }
@@ -350,6 +386,16 @@ void Gestures::stop() { active_.reset(); }
 #ifdef SCREENCAM_TEST
 bool Gestures::testAction(UINT msg, float x, float y, int delta) {
     auto& a = *active_;
+    if (msg==WM_SETCURSOR) {
+        a.control.highlight(true,{x,y});
+        auto& s=a.control.state;
+        POINT tip{a.rect.left+rounded(x*a.control.width),a.rect.top+rounded(y*a.control.height)};
+        a.spot.arrow(tip,*s.arrow,s.dpi);
+        scene.update(s);
+        RECT bounds{};
+        return IsWindowVisible(a.spot.hwnd) && GetWindowRect(a.spot.hwnd,&bounds)
+            && bounds.left==tip.x && bounds.top==tip.y;
+    }
     if (msg==WM_HOTKEY) {
         if (!a.zoomKeys || !a.plainKey) return false;
         SendMessageW(a.canvas.hwnd,WM_HOTKEY,plainEsc,0);
