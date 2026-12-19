@@ -1,0 +1,49 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <Product Id="{56106B58-2B70-41BE-A392-E40886A024E1}" Name="ScreenCam" Language="1033" Version="0.1.1"
+           Manufacturer="ScreenCam" UpgradeCode="{17C6785E-DB60-4E2D-8F51-6DBB5D06C7D8}">
+    <Package InstallerVersion="500" Compressed="yes" InstallScope="perMachine"
+             InstallPrivileges="elevated" Platform="x64" />
+    <MajorUpgrade DowngradeErrorMessage="A newer version of ScreenCam is installed."/>
+    <MediaTemplate EmbedCab="yes" CompressionLevel="high"/>
+    <Icon Id="ScreenCam.ico" SourceFile="tray\ScreenCam.ico"/>
+    <Property Id="ARPPRODUCTICON" Value="ScreenCam.ico"/>
+    <Property Id="ARPHELPLINK" Value="https://github.com/TJurijs/ScreenCam"/>
+    <Property Id="WINBUILD">
+      <RegistrySearch Id="CurrentBuild" Root="HKLM"
+                      Key="SOFTWARE\Microsoft\Windows NT\CurrentVersion"
+                      Name="CurrentBuildNumber" Type="raw" Win64="yes"/>
+    </Property>
+    <Condition Message="ScreenCam requires Windows 11 x64.">
+      Installed OR (VersionNT64 AND WINBUILD &gt;= "22000")
+    </Condition>
+    <Directory Id="TARGETDIR" Name="SourceDir">
+      <Directory Id="ProgramMenuFolder"/>
+      <Directory Id="ProgramFiles64Folder">
+        <Directory Id="INSTALLFOLDER" Name="ScreenCam">
+          <Component Id="TrayApp" Guid="{B6A51D05-7BFC-4543-A415-86F5537C3343}" Win64="yes">
+            <File Id="TrayExe" Source="out\ScreenCam.exe" KeyPath="yes">
+              <Shortcut Id="LaunchApp" Directory="ProgramMenuFolder" Name="ScreenCam"
+                        WorkingDirectory="INSTALLFOLDER" Icon="ScreenCam.ico"
+                        Advertise="yes" Description="Share a window or screen as a webcam"/>
+            </File>
+          </Component>
+          <Component Id="MediaSource" Guid="{48F419B3-30E0-4E1F-BBD4-D587F8798B88}" Win64="yes">
+            <File Id="SourceDll" Source="out\ScreenCamSource.dll" KeyPath="yes"/>
+            <RegistryKey Root="HKLM" Key="Software\Classes\CLSID\{34ADCB99-4FA2-4F60-83E2-3A803C1DBBA3}">
+              <RegistryValue Type="string" Value="ScreenCam Media Source"/>
+              <RegistryKey Key="InprocServer32">
+                <RegistryValue Type="string" Value="[#SourceDll]"/>
+                <RegistryValue Name="ThreadingModel" Type="string" Value="Both"/>
+              </RegistryKey>
+            </RegistryKey>
+          </Component>
+        </Directory>
+      </Directory>
+    </Directory>
+    <Feature Id="ScreenCam" Title="ScreenCam" Level="1">
+      <ComponentRef Id="TrayApp"/>
+      <ComponentRef Id="MediaSource"/>
+    </Feature>
+  </Product>
+</Wix>

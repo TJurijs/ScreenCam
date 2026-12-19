@@ -1,0 +1,16 @@
+/build/
+/out/
+/.vs/
+*.user
+*.obj
+*.pdb
+*.ilk
+*.res
+*.exp
+*.lib
+*.exe
+*.dll
+*.msi
+*.wixobj
+*.wixpdb
+*.log
