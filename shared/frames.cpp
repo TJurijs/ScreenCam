@@ -6,8 +6,6 @@
 #include <cstdio>
 
 namespace {
-constexpr UINT W = 1920, H = 1080;
-constexpr DWORD Bytes = W * H * 3 / 2;
 
 void PipeName(const GUID& id, wchar_t (&name)[96]) {
     wchar_t guid[40]{};
@@ -41,7 +39,7 @@ bool Transfer(HANDLE pipe, HANDLE event, HANDLE cancel, BYTE* bytes, DWORD count
     return FinishIO(pipe, op, ready, count, cancel);
 }
 
-void CopyPlane(BYTE* dest, UINT dstStride, const BYTE* src, UINT srcStride, UINT lines) {
+void CopyPlane(BYTE* dest, UINT dstStride, const BYTE* src, UINT srcStride, UINT W, UINT lines) {
     if (dstStride == W && srcStride == W) {
         memcpy(dest, src, W * lines);
         return;
@@ -55,6 +53,9 @@ void CopyPlane(BYTE* dest, UINT dstStride, const BYTE* src, UINT srcStride, UINT
 // crosses that boundary without granting users a global memory mapping.
 // Keep the latest complete frame only, including when a window is static.
 struct FrameWriter::State {
+    explicit State(VideoProfile format) : output(format), Bytes(format.bytes()) {}
+    const VideoProfile output;
+    const DWORD Bytes;
     HANDLE stop = nullptr, event = nullptr, pipe = INVALID_HANDLE_VALUE;
     std::mutex frames;
     std::unique_ptr<BYTE[]> writing{new BYTE[Bytes]}, latest{new BYTE[Bytes]}, sending{new BYTE[Bytes]};
@@ -70,8 +71,9 @@ struct FrameWriter::State {
     }
 
     HRESULT Start(const GUID& id) {
-        memset(sending.get(), 16, W * H);
-        memset(sending.get() + W * H, 128, W * H / 2);
+        const auto luma = output.width * output.height;
+        memset(sending.get(), 16, luma);
+        memset(sending.get() + luma, 128, luma / 2);
         stop = CreateEventW(nullptr, TRUE, FALSE, nullptr);
         if (!stop) return HRESULT_FROM_WIN32(GetLastError());
         event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
@@ -122,10 +124,11 @@ struct FrameWriter::State {
 
 FrameWriter::FrameWriter() = default;
 FrameWriter::~FrameWriter() = default;
-HRESULT FrameWriter::Open(const GUID& channel) {
+VideoProfile FrameWriter::profile() const { return state_ ? state_->output : FullHD; }
+HRESULT FrameWriter::Open(const GUID& channel, bool uhd) {
     if (state_) return HRESULT_FROM_WIN32(ERROR_ALREADY_INITIALIZED);
     try {
-        auto state = std::make_unique<State>();
+        auto state = std::make_unique<State>(uhd ? UltraHD : FullHD);
         HRESULT hr = state->Start(channel);
         if (SUCCEEDED(hr)) state_ = std::move(state);
         return hr;
@@ -136,10 +139,11 @@ void FrameWriter::Close() { state_.reset(); }
 
 // Single capture producer. Stop the producer before calling Close.
 bool FrameWriter::Publish(const BYTE* y, const BYTE* uv, UINT strideY, UINT strideUV) {
+    const auto [W,H,fps] = profile();
     if (!state_ || !y || !uv || strideY < W || strideUV < W) return false;
     auto& s = *state_;
-    CopyPlane(s.writing.get(), W, y, strideY, H);
-    CopyPlane(s.writing.get() + W * H, W, uv, strideUV, H / 2);
+    CopyPlane(s.writing.get(), W, y, strideY, W, H);
+    CopyPlane(s.writing.get() + W * H, W, uv, strideUV, W, H / 2);
     std::lock_guard lock(s.frames);
     s.latest.swap(s.writing);
     s.updated = true;
@@ -155,14 +159,19 @@ void FrameReader::Disconnect() {
     if (pipe_ != INVALID_HANDLE_VALUE) CloseHandle(pipe_);
     pipe_ = INVALID_HANDLE_VALUE;
 }
-void FrameReader::SetChannel(const GUID& channel) {
+void FrameReader::SetChannel(const GUID& channel, bool uhd) {
     Disconnect();
     channel_ = channel;
+    buffer_.reset();
+    input_ = uhd ? UltraHD : FullHD;
 }
 
 bool FrameReader::Read(BYTE* dest, LONG stride, UINT width, UINT height) {
+    const auto [W,H,fps] = input_;
+    const DWORD Bytes = input_.bytes();
     if (!dest || stride < static_cast<LONG>(width) ||
-        !((width == W && height == H) || (width == 1280 && height == 720))) return false;
+        !((width == W && height == H) || (width == 1920 && height == 1080)
+            || (width == 1280 && height == 720))) return false;
     if (!event_) event_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     if (!event_) return false;
     if (pipe_ == INVALID_HANDLE_VALUE) {
@@ -172,7 +181,7 @@ bool FrameReader::Read(BYTE* dest, LONG stride, UINT width, UINT height) {
             OPEN_EXISTING, FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_ANONYMOUS, nullptr);
         if (pipe_ == INVALID_HANDLE_VALUE) return false;
     }
-    bool direct = width == W && stride == W;
+    bool direct = width == W && UINT(stride) == W;
     if (!direct && !buffer_) buffer_.reset(new(std::nothrow) BYTE[Bytes]);
     BYTE* raw = direct ? dest : buffer_.get();
     BYTE request = 1;
@@ -183,7 +192,31 @@ bool FrameReader::Read(BYTE* dest, LONG stride, UINT width, UINT height) {
     }
     if (direct) return true;
     if (width == W) {
-        CopyPlane(dest, stride, raw, W, H * 3 / 2);
+        CopyPlane(dest, stride, raw, W, W, H * 3 / 2);
+    } else if (W == UltraHD.width) {
+        // A meeting client may negotiate 1080p or 720p in 4K mode. Average
+        // each plane separately, keeping interleaved chroma pairs together.
+        auto downsample = [&]<UINT factor, UINT channels>(UINT yBase, UINT lines) {
+            for (UINT y=0; y<lines; ++y) {
+                auto src = raw + size_t(yBase + y*factor)*W;
+                auto row = dest + size_t((yBase ? height : 0) + y)*stride;
+                for (UINT x=0; x<width; ++x) {
+                    const BYTE* p = src + (x/channels)*channels*factor + x%channels;
+                    UINT sum = 0;
+                    for (UINT dy=0; dy<factor; ++dy)
+                        for (UINT dx=0; dx<factor; ++dx)
+                            sum += p[dy*W + dx*channels];
+                    row[x] = static_cast<BYTE>((sum+factor*factor/2)/(factor*factor));
+                }
+            }
+        };
+        if (width==1920) {
+            downsample.operator()<2,1>(0,height);
+            downsample.operator()<2,2>(H,height/2);
+        } else {
+            downsample.operator()<3,1>(0,height);
+            downsample.operator()<3,2>(H,height/2);
+        }
     } else {
         // 1080p -> 720p. Average a 3x3 group into 2x2 samples per channel.
         auto scale = [&](UINT yBase, UINT lines, UINT channels) {

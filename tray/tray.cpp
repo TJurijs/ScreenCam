@@ -2,6 +2,7 @@
 #define NOMINMAX
 #endif
 #include "tray.h"
+#include "../present/gestures.h"
 #include <windowsx.h>
 #include <shellapi.h>
 #include <dwmapi.h>
@@ -23,7 +24,7 @@
 
 #ifdef SCREENCAM_TEST
 struct Engine {
-    HRESULT Start(HWND, HMONITOR, HWND, UINT) { return E_NOTIMPL; }
+    HRESULT Start(HWND, HMONITOR, HWND, UINT, bool, present::Scene*) { return E_NOTIMPL; }
     void Stop() {}
 };
 #else
@@ -34,13 +35,13 @@ namespace {
 using namespace Gdiplus;
 using std::wstring;
 
-constexpr int Width = 360, Height = 428, VisibleRows = 5;
+constexpr int Width = 360, Height = 474, VisibleRows = 5;
 constexpr UINT TrayEvent = WM_APP + 31, CaptureError = WM_APP + 32;
 constexpr UINT Refresh = 1, RetryIcon = 2;
 constexpr ARGB Base = 0xff191b1e, Card = 0xff23262a, Edge = 0xff35383d;
 constexpr ARGB Ink = 0xfff4f6f7, Muted = 0xffabb2ba, Mint = 0xff81f0ce;
 constexpr ARGB Coral = 0xffff7e79, Dark = 0xff102524;
-enum Part { None, More, Screen, WindowTab, Source, Action, Scroll, FirstItem = 10 };
+enum Part { None, More, Screen, WindowTab, Source, Action, Scroll, Hd, Uhd, Help, FirstItem = 10 };
 enum class Shape { Monitor, Window, Arrow, Check, Chevron, Stop, Dots };
 
 struct Box {
@@ -50,8 +51,9 @@ struct Box {
 constexpr Box menuBtn{310, 12, 32, 32}, tabs{18, 57, 324, 40};
 constexpr Box screenTab{21, 60, 158, 34}, windowTab{181, 60, 158, 34};
 constexpr Box preview{18, 111, 324, 182}, sourceRow{18, 293, 324, 46};
-constexpr Box sourceList{18, 111, 324, 228}, primary{18, 354, 324, 44};
-constexpr Box footer{10, 399, 340, 26};
+constexpr Box sourceList{18, 111, 324, 228}, primary{18, 400, 324, 44};
+constexpr Box hdBox{18,351,158,36}, uhdBox{184,351,158,36};
+constexpr Box footer{10, 444, 340, 28};
 
 void rounded(GraphicsPath& path, Box box, float r) {
     const auto [x,y,w,h] = box;
@@ -277,12 +279,14 @@ BOOL CALLBACK enumerateMonitor(HMONITOR display, HDC, LPRECT, LPARAM data) {
 struct Tray {
     HWND hwnd{};
     HINSTANCE instance;
+    present::Gestures gestures;
     Engine engine;
     HTHUMBNAIL thumb{};
     HICON logo{}, trayIcon{};
     std::vector<Entry> entries;
     Entry windowChoice, screenChoice;
     bool windowMode{}, live{}, busy{}, picking{}, inMenu{}, keyboard{};
+    bool uhd{}, help{};
     int hover{}, pressed{}, focus{Action}, offset{}, row{};
     float scale{1};
     ULONGLONG started{}, lastHide{};
@@ -370,7 +374,19 @@ struct Tray {
         tab(Screen, screenTab, L"Screen", !windowMode, Shape::Monitor);
         tab(WindowTab, windowTab, L"Window", windowMode, Shape::Window);
 
-        if (picking) {
+        if (help) {
+            c.tile(sourceList,12,Card,Edge);
+            c.label(L"Hold left Ctrl + left Alt", {34,122,290,26},Mint,15,true);
+            const wchar_t* gesture[] = {L"Move",L"Scroll",L"Click",L"Left drag",L"Right-click"};
+            const wchar_t* result[] = {L"Highlight the cursor",L"Zoom toward the cursor",L"Show a ripple",L"Draw on the picture",L"Clear drawings"};
+            for (int i=0;i<5;++i) {
+                c.label(gesture[i],{34,154.f+27*i,98,24},Ink,13,true);
+                c.label(result[i],{128,154.f+27*i,205,24},Muted,13);
+            }
+            c.tile({34,294,292,1},.5f,Edge);
+            c.label(L"Esc", {34,300,90,30},Ink,13,true);
+            c.label(L"Reset zoom at any time", {128,300,205,30},Muted,13);
+        } else if (picking) {
             c.tile(sourceList, 12, Card, Edge);
             const int count = int(entries.size());
             for (int i=offset; i<std::min(count, offset+VisibleRows); ++i) {
@@ -399,27 +415,36 @@ struct Tray {
             drawEntry(c, selected(), sourceRow, false);
             mark(c, Source, {21,296,318,40});
         }
-        const bool idle = !enabled() && !picking;
+        auto quality = [&](int id, Box box, bool active, const wchar_t* name, const wchar_t* rate) {
+            c.tile(box,9,active ? 0xff203730 : hover==id ? 0xff303438 : Card,
+                   active ? 0xff48947f : Edge);
+            c.label(name,{box.x+13,box.y,32,box.h},active ? Mint : Muted,14,true);
+            c.label(rate,{box.x+41,box.y,110,box.h},active ? Ink : Muted,12.5f);
+            mark(c,id,box,9);
+        };
+        quality(Hd,hdBox,!uhd,L"HD",L"1080p  ·  60 fps");
+        quality(Uhd,uhdBox,uhd,L"4K",L"2160p  ·  30 fps");
+        const bool idle = !enabled() && !picking && !help;
         const bool hot = hover == Action;
-        const ARGB button = picking ? hot ? Edge : Card : idle ? Edge :
+        const ARGB button = picking || (help && !live) ? hot ? Edge : Card : idle ? Edge :
             live ? hot ? 0xffff9691 : Coral : hot ? 0xff9bf8dc : Mint;
-        const ARGB legend = picking ? Ink : idle ? Muted : live ? 0xff391313 : Dark;
+        const ARGB legend = picking || (help && !live) ? Ink : idle ? Muted : live ? 0xff391313 : Dark;
         c.tile(primary, 10, button);
         if (pressed == Action && hot) c.tile(primary, 10, 0x21000000);
-        const wchar_t* text = picking ? L"Cancel" : busy ? (live ? L"Stopping…" : L"Starting…")
+        const wchar_t* text = help && !live ? L"Back" : picking ? L"Cancel" : busy ? (live ? L"Stopping…" : L"Starting…")
                                                     : live ? L"Stop sharing" : L"Start sharing";
         Box actionText = primary;
-        if (!busy && !picking) {
-            c.symbol(live ? Shape::Stop : Shape::Arrow, 119, 367, legend);
+        if (!busy && !picking && (!help || live)) {
+            c.symbol(live ? Shape::Stop : Shape::Arrow, 119, 413, legend);
             actionText.x += 12;
         }
         c.label(text, actionText, legend, 15, true, StringAlignmentCenter);
-        mark(c, Action, {15,351,330,50}, 13);
-        const bool failed = FAILED(problem) && !picking;
-        c.label(picking ? (windowMode ? L"Choose a window to preview" : L"Choose a display") :
-                failed ? error() : live ? L"Select ScreenCam as your camera in the call." :
-                L"1080p   \u00b7   Up to 60 fps", footer,
-                failed ? Coral : Muted, 12, false, StringAlignmentCenter);
+        mark(c, Action, {15,397,330,50}, 13);
+        const bool failed = FAILED(problem) && !picking && !help;
+        c.label(help ? L"Back to preview" : picking ? (windowMode ? L"Choose a window to preview" : L"Choose a display") :
+                failed ? error() : L"Left Ctrl + left Alt   ·   Gesture guide  ›", footer,
+                failed ? Coral : hover==Help ? Mint : Muted, 12.5f, false, StringAlignmentCenter);
+        mark(c,Help,{56,448,248,20},6);
     }
 
     void invalidate() { InvalidateRect(hwnd, nullptr, FALSE); }
@@ -442,7 +467,7 @@ struct Tray {
 
     void previewSelected() {
         releaseThumb();
-        if (!picking && windowMode && selected() && IsWindowVisible(hwnd)) {
+        if (!picking && !help && windowMode && selected() && IsWindowVisible(hwnd)) {
             if (SUCCEEDED(DwmRegisterThumbnail(hwnd, selected().window, &thumb))) fitThumb();
         }
         hover = None;
@@ -519,7 +544,7 @@ struct Tray {
     void show() {
         if (busy) return;
         position();
-        picking = keyboard = false;
+        help = picking = keyboard = false;
         focus = Action;
         if (!live) refresh();
         ShowWindow(hwnd, SW_SHOWNORMAL);
@@ -562,6 +587,8 @@ struct Tray {
         invalidate();
         UpdateWindow(hwnd);
         engine.Stop();
+        gestures.stop();
+        help=false;
         busy = live = false;
         problem = error;
         loadIcons();
@@ -586,7 +613,9 @@ struct Tray {
         // A previous capture may have posted a late error during shutdown.
         MSG stale{};
         while (PeekMessageW(&stale, hwnd, CaptureError, CaptureError, PM_REMOVE)) {}
-        problem = engine.Start(selected().window, selected().display, hwnd, CaptureError);
+        problem = engine.Start(selected().window, selected().display, hwnd, CaptureError,
+                               uhd,&gestures.scene);
+        if (SUCCEEDED(problem)) problem=gestures.start(selected().window,selected().display,hwnd);
         busy = false;
         if (SUCCEEDED(problem)) {
             started = GetTickCount64();
@@ -595,6 +624,7 @@ struct Tray {
             notifyShell(NIM_MODIFY);
         } else {
             engine.Stop();
+            gestures.stop();
             if (!IsWindowVisible(hwnd)) notifyShell(NIM_MODIFY, error());
         }
         invalidate();
@@ -606,6 +636,7 @@ struct Tray {
         invalidate();
         HMENU popup = CreatePopupMenu();
         AppendMenuW(popup, MF_STRING, 1, L"&Open ScreenCam");
+        AppendMenuW(popup, MF_STRING, 4, L"&Gesture guide");
         if (live) AppendMenuW(popup, MF_STRING, 2, L"&Stop sharing");
         AppendMenuW(popup, MF_SEPARATOR, 0, nullptr);
         AppendMenuW(popup, MF_STRING, 3, live ? L"Stop sharing and e&xit" : L"E&xit ScreenCam");
@@ -617,6 +648,7 @@ struct Tray {
         invalidate();
         PostMessageW(hwnd, WM_NULL, 0, 0);
         if (command == 1) show();
+        else if (command == 4) {show(); click(Help);}
         else if (command == 2) stop();
         else if (command == 3) PostMessageW(hwnd, WM_CLOSE, 0, 0);
         else if (GetForegroundWindow() != hwnd) hide();
@@ -635,6 +667,14 @@ struct Tray {
             POINT p{px(342),px(46)};
             ClientToScreen(hwnd, &p);
             menu(p);
+        } else if (part==Help || (help && !live && part==Action)) {
+            help=!help;
+            focus=help ? Help : Action;
+            previewSelected();
+        } else if (!live && (part==Hd || part==Uhd)) {
+            uhd=part==Uhd;
+            focus=part;
+            invalidate();
         } else if (part == Action && picking) {
             pick(false);
         } else if (part == Action && enabled()) {
@@ -642,6 +682,7 @@ struct Tray {
             else start();
         } else if (!live && (part == Screen || part == WindowTab)) {
             windowMode = part == WindowTab;
+            help=false;
             problem = S_OK;
             refresh();
             pick(false);
@@ -661,10 +702,14 @@ struct Tray {
         float x = GET_X_LPARAM(lParam)/scale, y = GET_Y_LPARAM(lParam)/scale;
         if (busy) return None;
         if (menuBtn.contains(x,y)) return More;
-        if ((enabled() || picking) && primary.contains(x,y)) return Action;
+        if ((enabled() || picking || help) && primary.contains(x,y)) return Action;
+        if (!picking && (help || SUCCEEDED(problem)) && footer.contains(x,y)) return Help;
         if (live) return None;
         if (screenTab.contains(x,y)) return Screen;
         if (windowTab.contains(x,y)) return WindowTab;
+        if (hdBox.contains(x,y)) return Hd;
+        if (uhdBox.contains(x,y)) return Uhd;
+        if (help) return None;
         if (picking && sourceList.contains(x,y)) {
             if (x >= 332 && entries.size() > VisibleRows) return Scroll;
             const int index = offset + int((y-115)/44);
@@ -687,7 +732,8 @@ struct Tray {
         keyboard = true;
         hover = None;
         if (code == VK_ESCAPE) {
-            if (picking) pick(false);
+            if (help) click(Help);
+            else if (picking) pick(false);
             else hide();
         } else if (picking) {
             if (code == VK_RETURN || code == VK_SPACE) click(FirstItem+row);
@@ -700,12 +746,15 @@ struct Tray {
         } else if (code == VK_RETURN || code == VK_SPACE) click(focus);
         else if (code == VK_LEFT || code == VK_RIGHT || code == VK_DOWN || code == VK_UP) {
             if (!live && (focus == Screen || focus == WindowTab)) click(windowMode ? Screen : WindowTab);
-            else if (!live && canChoose()) click(Source);
+            else if (!live && (focus==Hd || focus==Uhd)) click(uhd ? Hd : Uhd);
+            else if (!live && !help && canChoose()) click(Source);
         } else if (code == VK_TAB) {
             std::vector<int> order{More};
             if (!live) order.push_back(windowMode ? WindowTab : Screen);
-            if (canChoose()) order.push_back(Source);
-            if (enabled()) order.push_back(Action);
+            if (!help && canChoose()) order.push_back(Source);
+            if (!live) order.push_back(uhd ? Uhd : Hd);
+            if (enabled() || help) order.push_back(Action);
+            if (help || SUCCEEDED(problem)) order.push_back(Help);
             const auto index = std::find(order.begin(), order.end(), focus) - order.begin();
             focus = order[(index + order.size() + (GetKeyState(VK_SHIFT) < 0 ? -1 : 1)) % order.size()];
         }
@@ -820,6 +869,7 @@ struct Tray {
             releaseThumb();
             notifyShell(NIM_DELETE);
             engine.Stop();
+            gestures.stop();
             PostQuitMessage(0);
             return 0;
         }
@@ -909,7 +959,16 @@ int CheckTrayInteractions() {
         panel.live = false;
         if (at(40,70) != Screen || at(290,70) != WindowTab || at(210,315) != Source) return 14;
         panel.live = true;
-        if (at(40,70) != None || at(210,315) != None || at(125,370) != Action) return 15;
+        if (at(40,70) != None || at(210,315) != None || at(125,420) != Action || at(88,369)!=None) return 15;
+        panel.live=false;
+        panel.click(at(220,369));
+        if (!panel.uhd) return 17;
+        panel.click(at(60,369));
+        if (panel.uhd) return 18;
+        panel.click(at(170,456));
+        if (!panel.help) return 19;
+        panel.key(VK_ESCAPE);
+        if (panel.help) return 20;
     }
     panel.live = false;
     panel.selected() = {};
@@ -918,11 +977,13 @@ int CheckTrayInteractions() {
     return 0;
 }
 
-int RenderTrayPreview(const wchar_t* path, bool live) {
+int RenderTrayPreview(const wchar_t* path, bool live, bool help) {
     DrawingSession session;
     Tray panel(GetModuleHandleW(nullptr));
     panel.scale = 2;
     panel.live = live;
+    panel.uhd = live;
+    panel.help = help;
     panel.started = GetTickCount64() - 48'000;
     panel.loadIcons();
     panel.screenChoice.name = L"Display 1";

@@ -16,13 +16,16 @@ constexpr wchar_t registration[] =
 // and shutdown run in an MTA, as required by the Windows camera privacy UI.
 struct Engine::Session {
     GUID channel{};
+    bool uhd = false;
     FrameWriter writer;
     ScreenCapture capture;
     HANDLE ready = nullptr, stop = nullptr;
     HRESULT result = E_FAIL;
     std::thread media;
 
-    HRESULT Begin(HWND window, HMONITOR display, HWND notify, UINT failureMessage) {
+    HRESULT Begin(HWND window, HMONITOR display, HWND notify, UINT failureMessage,
+                  bool use4K, present::Scene* scene) {
+        uhd = use4K;
         wchar_t dll[MAX_PATH]{};
         DWORD bytes = sizeof(dll);
         if (RegGetValueW(HKEY_LOCAL_MACHINE, registration, nullptr, RRF_RT_REG_SZ,
@@ -35,13 +38,13 @@ struct Engine::Session {
         if (!ready) return HRESULT_FROM_WIN32(GetLastError());
         stop = CreateEventW(nullptr, TRUE, FALSE, nullptr);
         if (!stop) return HRESULT_FROM_WIN32(GetLastError());
-        hr = writer.Open(channel);
+        hr = writer.Open(channel, uhd);
         if (FAILED(hr)) return hr;
         media = std::thread(&Session::Register, this);
         if (WaitForSingleObject(ready, INFINITE) != WAIT_OBJECT_0)
             return HRESULT_FROM_WIN32(GetLastError());
         if (FAILED(result)) return result;
-        return capture.Start(window, display, writer, notify, failureMessage);
+        return capture.Start(window, display, writer, notify, failureMessage, scene);
     }
 
     void Register() {
@@ -54,6 +57,7 @@ struct Engine::Session {
                MFVirtualCameraLifetime_Session, MFVirtualCameraAccess_CurrentUser,
                L"ScreenCam", sourceId, nullptr, 0, &camera);
         if (SUCCEEDED(hr)) hr = camera->SetGUID(SCREENCAM_CHANNEL, channel);
+        if (SUCCEEDED(hr)) hr = camera->SetUINT32(SCREENCAM_UHD, uhd ? 1 : 0);
         if (SUCCEEDED(hr)) hr = camera->Start(nullptr);
         result = hr;
         SetEvent(ready);
@@ -82,12 +86,13 @@ struct Engine::Session {
 Engine::Engine() = default;
 Engine::~Engine() = default;
 
-HRESULT Engine::Start(HWND window, HMONITOR display, HWND notify, UINT failureMessage) {
+HRESULT Engine::Start(HWND window, HMONITOR display, HWND notify, UINT failureMessage,
+                      bool uhd, present::Scene* scene) {
     if ((window == nullptr) == (display == nullptr) || !notify || !failureMessage) return E_INVALIDARG;
     if (session_) return HRESULT_FROM_WIN32(ERROR_BUSY);
     try {
         auto session = std::make_unique<Session>();
-        HRESULT hr = session->Begin(window, display, notify, failureMessage);
+        HRESULT hr = session->Begin(window, display, notify, failureMessage, uhd, scene);
         if (SUCCEEDED(hr)) session_ = std::move(session);
         return hr;
     } catch (...) { return E_OUTOFMEMORY; }

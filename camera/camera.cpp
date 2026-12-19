@@ -71,7 +71,7 @@ HRESULT CreateType(Mode mode, IMFMediaType** result) {
     return type.CopyTo(result);
 }
 
-HRESULT SelectedMode(IMFPresentationDescriptor* presentation, Mode& selected) {
+HRESULT SelectedMode(IMFPresentationDescriptor* presentation, Mode& selected, bool uhd) {
     DWORD count, id;
     TRY_MF(presentation->GetStreamDescriptorCount(&count));
     if (count != 1) return MF_E_INVALIDSTREAMNUMBER;
@@ -92,7 +92,7 @@ HRESULT SelectedMode(IMFPresentationDescriptor* presentation, Mode& selected) {
     if (major != MFMediaType_Video || subtype != MFVideoFormat_NV12) return MF_E_INVALIDMEDIATYPE;
     TRY_MF(MFGetAttributeSize(type.Get(), MF_MT_FRAME_SIZE, &width, &height));
     TRY_MF(MFGetAttributeRatio(type.Get(), MF_MT_FRAME_RATE, &numerator, &denominator));
-    for (auto mode : modes) {
+    for (auto mode : availableModes(uhd)) {
         if (mode.width == width && mode.height == height && denominator &&
             UINT64(mode.fps) * denominator == numerator) {
             selected = mode;
@@ -107,9 +107,12 @@ class Stream final : public MediaObject<ChainInterfaces<IMFMediaStream2, IMFMedi
     ComPtr<IMFStreamDescriptor> descriptor_;
     std::unique_ptr<Delivery> delivery_;
     MF_STREAM_STATE state_ = MF_STREAM_STATE_STOPPED;
+    bool uhd_ = false;
 
 public:
-    HRESULT Initialize(IMFStreamDescriptor** out) {
+    HRESULT Initialize(IMFStreamDescriptor** out, bool uhd) {
+        uhd_ = uhd;
+        const auto modes = availableModes(uhd);
         TRY_MF(MFCreateEventQueue(&events_));
         ComPtr<IMFMediaType> types[std::size(modes)];
         IMFMediaType* list[std::size(modes)];
@@ -137,7 +140,7 @@ public:
         TRY_MF(handler->SetCurrentMediaType(type.Get()));
         auto delivery = std::unique_ptr<Delivery>(new (std::nothrow) Delivery);
         if (!delivery) return E_OUTOFMEMORY;
-        TRY_MF(delivery->Start(allocator, events_.Get(), type.Get(), mode, channel));
+        TRY_MF(delivery->Start(allocator, events_.Get(), type.Get(), mode, channel, uhd_));
         parent_ = parent;
         delivery_ = std::move(delivery);
         state_ = MF_STREAM_STATE_RUNNING;
@@ -204,6 +207,7 @@ class Source final : public MediaObject<
     ComPtr<Stream> stream_;
     ComPtr<IMFVideoSampleAllocator> allocator_;
     GUID channel_{};
+    bool uhd_ = false;
     bool running_ = false;
     bool announced_ = false;
 
@@ -213,11 +217,13 @@ class Source final : public MediaObject<
         if (activation) {
             TRY_MF(activation->CopyAllItems(attrs_.Get()));
             activation->GetGUID(SCREENCAM_CHANNEL, &channel_);
+            UINT32 requested = 0;
+            uhd_ = SUCCEEDED(activation->GetUINT32(SCREENCAM_UHD, &requested)) && requested == 1;
         }
         TRY_MF(attrs_->SetGUID(MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE, MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID));
         stream_ = Make<Stream>();
         if (!stream_) return E_OUTOFMEMORY;
-        TRY_MF(stream_->Initialize(&descriptor_));
+        TRY_MF(stream_->Initialize(&descriptor_, uhd_));
         IMFStreamDescriptor* descriptors[] = {descriptor_.Get()};
         TRY_MF(MFCreatePresentationDescriptor(1, descriptors, &presentation_));
         return presentation_->SelectStream(0);
@@ -253,7 +259,7 @@ public:
         std::lock_guard lock(mutex_);
         if (closed_) return MF_E_SHUTDOWN;
         Mode mode{};
-        TRY_MF(SelectedMode(presentation, mode));
+        TRY_MF(SelectedMode(presentation, mode, uhd_));
         // The source reader can renegotiate a live format with Start alone.
         // Cancel queued requests before reinitializing its sample allocator.
         if (running_) {

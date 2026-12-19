@@ -2,18 +2,52 @@
 // R32_UINT lets us write the entire NV12 buffer in one pass, even on
 // hardware without native NV12 UAV or RGB-to-NV12 video processor support.
 Texture2D<float4> image : register(t0);
+Texture2D<float4> strokes : register(t1);
 SamplerState linearClamp : register(s0);
 RWTexture2D<uint> nv12 : register(u0);
 
 cbuffer Layout : register(b0) {
     float2 offset;
     float2 fitSize;
+    float2 crop;
+    float span;
+    float inkEnabled;
+    float2 sourceSize;
+    float2 outputSize;
+    float2 pointer;
+    float radius;
+    float dpi;
+    float2 click;
+    float ripple;
+    float unused;
 };
 
 float3 colorAt(float2 pixel) {
     float2 uv = (pixel + 0.5 - offset) / fitSize;
     if (any(uv < 0) || any(uv >= 1)) return 0;
-    return image.SampleLevel(linearClamp, uv, 0).rgb;
+    uv = crop + uv * span;
+    float3 col = image.SampleLevel(linearClamp, uv, 0).rgb;
+    if (inkEnabled > 0) {
+        float4 ink = strokes.SampleLevel(linearClamp, uv, 0);
+        col = ink.rgb + col * (1.0 - ink.a);
+    }
+    // Keep the viewport border local. Only the spotlight, pulse and
+    // premultiplied ink layer are part of the virtual camera picture.
+    float aa = max(.5, sourceSize.x * span / fitSize.x);
+    if (radius > 0) {
+        float r = length((uv-pointer)*sourceSize);
+        float ring = abs(r-radius);
+        col = lerp(col, float3(1,.82,.16), .24*saturate((radius-r)/aa));
+        col = lerp(col, float3(.1,.07,.02), .72*saturate((2.3*dpi-ring)/aa+.5));
+        col = lerp(col, float3(1,.85,.25), saturate((1.35*dpi-ring)/aa+.5));
+    }
+    if (ripple >= 0) {
+        float r = length((uv-click)*sourceSize);
+        float edge = abs(r-(9+43*ripple)*dpi);
+        col = lerp(col, float3(.05,.12,.1), .65*(1-ripple)*saturate((4*dpi-edge)/aa+.5));
+        col = lerp(col, float3(.34,1,.82), (1-ripple)*saturate((2.8*dpi-edge)/aa+.5));
+    }
+    return col;
 }
 
 // BT.709, limited range. Input is nonlinear SDR RGB.
@@ -32,7 +66,7 @@ uint packUV(float3 rgb) {
 
 [numthreads(8, 8, 1)]
 void main(uint3 id : SV_DispatchThreadID) {
-    if (id.x >= 480 || id.y >= 540) return;
+    if (id.x*4u >= (uint)outputSize.x || id.y*2u >= (uint)outputSize.y) return;
     uint2 p = id.xy * uint2(4, 2);
     float3 a = colorAt(p);
     float3 b = colorAt(p + uint2(1, 0));
@@ -47,5 +81,5 @@ void main(uint3 id : SV_DispatchThreadID) {
     nv12[uint2(id.x, p.y + 1)] = packY(e, f, g, h);
     uint left = packUV(0.25 * (a + b + e + f));
     uint right = packUV(0.25 * (c + d + g + h));
-    nv12[uint2(id.x, 1080 + id.y)] = left | (right << 16);
+    nv12[uint2(id.x, uint(outputSize.y) + id.y)] = left | (right << 16);
 }

@@ -1,10 +1,10 @@
 # ScreenCam
 
-Share one window or an entire display as a webcam from the Windows 11 system tray. ScreenCam offers 1080p at up to 60 fps, with 1080p30 and 720p30 modes for apps that prefer them.
+Share one window or an entire display as a webcam from the Windows 11 system tray. Choose **HD (1080p at 60 fps)** for motion or **4K (2160p at 30 fps)** for fine detail. Zoom in and draw on a live picture while your own desktop stays at its usual scale.
 
 <p>
   <img src="docs/ready.png" width="330" alt="ScreenCam ready to share a display">
-  <img src="docs/live.png" width="330" alt="ScreenCam sharing with the red stop control and elapsed time">
+  <img src="docs/gestures.png" width="330" alt="ScreenCam live in 4K with the gesture guide open">
 </p>
 
 ## Get started
@@ -12,10 +12,25 @@ Share one window or an entire display as a webcam from the Windows 11 system tra
 1. Download [ScreenCam-x64.msi](https://github.com/TJurijs/ScreenCam/releases/latest/download/ScreenCam-x64.msi), run it, and approve Windows setup. The installer is unsigned. Install only a copy you trust.
 2. Open **ScreenCam** from Start. Click the mint camera in the system tray to reopen it. Check the hidden icons menu if needed.
 3. Pick **Screen** to share a display, or **Window** to choose an open window and preview it privately. Click the source name to change the selection.
-4. Click **Start sharing**, then choose **ScreenCam Windows Virtual Camera** in the calling app. If its camera list was already open, refresh it.
+4. Choose **HD** or **4K** and click **Start sharing**. Select **ScreenCam (Windows Virtual Camera)** in the calling app. If its camera list was already open, refresh it.
 5. Click **Stop sharing** in the panel or right-click the red tray icon and choose **Stop sharing**.
 
 The camera exists only while sharing. When it disappears, the calling app decides whether to end video or switch to another available camera. Turn off video in the call before stopping if you want to avoid a fallback to your physical webcam.
+
+## Present with the mouse
+
+Hold **left Ctrl + left Alt** while sharing and move the pointer over the chosen screen or window. The yellow halo shows when the gesture controls are active. In window mode, point at the visible part of that window. Right Alt is left free for AltGr.
+
+| While holding both keys | What happens |
+|---|---|
+| Scroll | Zoom toward the pointer, from 1× to 6×. A mint outline on your desktop shows the source area in the webcam picture. |
+| Click | Send a brief ripple to draw attention to a spot. |
+| Left-drag | Draw a coral line. |
+| Right-click | Clear all drawings without changing zoom. |
+
+Release the keys to use the app normally. Zoom and drawings stay in place. Press **Esc** while zoomed to restore the full view and keep your drawings. Esc works normally again at 1×. Stopping a share resets everything. Open **Gesture guide** in the tray panel for a quick reminder.
+
+The pointer halo, ripple and ink appear in the camera feed. The outline only appears on your desktop. Ink stays fixed to the shared surface, so clear it before scrolling the underlying document. A mouse hook runs during sharing to consume gesture clicks and scrolling instead of passing them into the app. ScreenCam checks modifier state and registers Esc while zoomed. It doesn't record keystrokes or mouse activity.
 
 ## What gets shared
 
@@ -24,7 +39,7 @@ The camera exists only while sharing. When it disappears, the calling app decide
 - Locking or disconnecting the Windows session, suspending the PC, or exiting the tray app stops sharing. Capture never starts automatically.
 - Audio stays with your calling app. ScreenCam opens no physical cameras or microphones. It sends frames locally to Windows and makes no recordings or network requests. Other applications with camera access may read the virtual camera while it is active.
 
-The source is fitted to a 16:9 canvas without cropping. Protected content can appear black. Mirroring, resolution limits, frame rate caps, and background effects in a calling app can change how recipients see the picture.
+At 1× the source fits a 16:9 canvas without cropping. Protected content can appear black. Change output quality between shares. Both options retain 1080p30 and 720p30 as compatibility modes for calling apps. A smaller source will be scaled up in 4K mode. The detail you see still depends on the original pixels and the calling app's video settings.
 
 ## Requirements and removal
 
@@ -56,6 +71,8 @@ Run in a normal interactive Windows session with the camera idle. The capture te
 .\out\CameraTest.exe
 .\build.ps1 capture-test
 .\out\CaptureTest.exe --motion
+.\build.ps1 gesture-test
+.\out\GestureTest.exe
 .\build.ps1 system-test
 .\out\SystemTest.exe
 ```
@@ -64,6 +81,7 @@ Run in a normal interactive Windows session with the camera idle. The capture te
 
 - `tray/` contains the Win32 popup, icons, source picker, and private DWM window thumbnails.
 - `app/` owns the session-scoped [Media Foundation virtual camera](https://learn.microsoft.com/en-us/windows/win32/api/mfvirtualcamera/nf-mfvirtualcamera-mfcreatevirtualcamera).
+- `present/` handles the gesture controls, local overlay windows and source-relative annotations.
 - `capture/` uses Windows Graphics Capture and a Direct3D compute shader to fit and convert SDR frames to NV12.
 - `shared/` provides a local, access-controlled named pipe with a unique ID per sharing session. The producer keeps only the latest complete frame for delivery.
 - `camera/` is the COM source loaded by Windows Camera Frame Server. It responds to sample requests and supplies black frames when its channel is unavailable.

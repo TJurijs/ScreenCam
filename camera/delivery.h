@@ -8,14 +8,12 @@
 
 namespace camera {
 
-struct Mode {
-    UINT width, height, fps;
-    constexpr DWORD bytes() const noexcept { return width * height * 3 / 2; }
-    constexpr LONGLONG period() const noexcept { return (10000000LL + fps / 2) / fps; }
-};
-
-// All three are native NV12 modes. The reader scales the 720p fallback.
-constexpr Mode modes[] = {{1920, 1080, 60}, {1920, 1080, 30}, {1280, 720, 30}};
+using Mode = VideoProfile;
+using Modes = std::array<Mode, 3>;
+// Native capture first. Retain the lower compatibility modes for call clients.
+constexpr Modes availableModes(bool uhd) {
+    return Modes{uhd ? UltraHD : FullHD, Mode{1920,1080,30}, Mode{1280,720,30}};
+}
 
 // One worker exists only while a client has started this stream. It consumes
 // requests in order, sleeps between frames, and never wakes when there is no
@@ -23,6 +21,7 @@ constexpr Mode modes[] = {{1920, 1080, 60}, {1920, 1080, 30}, {1280, 720, 30}};
 class Delivery final {
     Mode mode_{};
     GUID channel_{};
+    bool uhd_ = false;
     Microsoft::WRL::ComPtr<IMFVideoSampleAllocator> allocator_;
     Microsoft::WRL::ComPtr<IMFMediaEventQueue> events_;
     bool initialized_ = false;
@@ -95,7 +94,7 @@ class Delivery final {
 
     HRESULT Pump() {
         FrameReader reader;
-        if (channel_ != GUID_NULL) reader.SetChannel(channel_);
+        if (channel_ != GUID_NULL) reader.SetChannel(channel_, uhd_);
         LONGLONG next = 0;
         HANDLE handles[] = {wake_, timer_};
         while (!stopping_) {
@@ -159,11 +158,12 @@ class Delivery final {
 
 public:
     HRESULT Start(IMFVideoSampleAllocator* allocator, IMFMediaEventQueue* events,
-                  IMFMediaType* type, Mode mode, REFGUID channel) {
+                  IMFMediaType* type, Mode mode, REFGUID channel, bool uhd) {
         allocator_ = allocator;
         events_ = events;
         mode_ = mode;
         channel_ = channel;
+        uhd_ = uhd;
         if (!allocator_) TRY_MF(MFCreateVideoSampleAllocatorEx(IID_PPV_ARGS(&allocator_)));
         TRY_MF(allocator_->InitializeSampleAllocator(5, type));
         initialized_ = true;

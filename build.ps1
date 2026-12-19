@@ -1,5 +1,5 @@
 param(
-    [ValidateSet('all','app','camera','tray-test','camera-test','capture-test','frames-test','system-test','msi')]
+    [ValidateSet('all','app','camera','tray-test','camera-test','capture-test','frames-test','gesture-test','system-test','msi')]
     [string]$Target = 'all',
     [string]$ToolRoot = $env:SCREENCAM_BUILD_TOOLS
 )
@@ -39,11 +39,12 @@ if ($Target -in 'all','camera','camera-test') {
     Invoke-ScreenCamBuild ScreenCamSource.dll @('camera/camera.cpp','shared/frames.cpp') @('/DLL','/DEF:camera/camera.def','/IMPLIB:build\ScreenCamSource.lib') @('/LD')
 }
 if ($Target -in 'all','app') {
-    Invoke-ScreenCamBuild ScreenCam.exe @('app/main.cpp','app/engine.cpp','tray/tray.cpp','capture/capture.cpp','shared/frames.cpp','app/app.rc') @('/SUBSYSTEM:WINDOWS')
+    Invoke-ScreenCamBuild ScreenCam.exe @('app/main.cpp','app/engine.cpp','tray/tray.cpp','present/gestures.cpp','capture/capture.cpp','shared/frames.cpp','app/app.rc') @('/SUBSYSTEM:WINDOWS')
 }
 switch ($Target) {
     'frames-test'  { Invoke-ScreenCamBuild FramesTest.exe @('shared/test.cpp','shared/frames.cpp') }
-    'tray-test'    { Invoke-ScreenCamBuild TrayTest.exe @('tray/test.cpp','tray/tray.cpp','app/app.rc') @() @('/DSCREENCAM_TEST') }
+    'gesture-test' { Invoke-ScreenCamBuild GestureTest.exe @('present/test.cpp','present/gestures.cpp','capture/capture.cpp','shared/frames.cpp') @() @('/DSCREENCAM_TEST') }
+    'tray-test'    { Invoke-ScreenCamBuild TrayTest.exe @('tray/test.cpp','tray/tray.cpp','present/gestures.cpp','app/app.rc') @() @('/DSCREENCAM_TEST') }
     'capture-test' { Invoke-ScreenCamBuild CaptureTest.exe @('capture/test.cpp','capture/capture.cpp','shared/frames.cpp') }
     'camera-test'  { Invoke-ScreenCamBuild CameraTest.exe @('camera/test.cpp','shared/frames.cpp') }
     'system-test'  { Invoke-ScreenCamBuild SystemTest.exe @('app/test.cpp','app/engine.cpp','capture/capture.cpp','shared/frames.cpp') }

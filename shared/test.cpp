@@ -31,5 +31,22 @@ int main() {
     printf("120 NV12 frame round trips in %llu ms\n",GetTickCount64() - start);
     writer.Close();
     assert(!reader.Read(dst.data(),w,w,h));
+    assert(SUCCEEDED(CoCreateGuid(&id)));
+    assert(SUCCEEDED(writer.Open(id,true)));
+    reader.SetChannel(id,true);
+    src.assign(UltraHD.bytes(), 65);
+    for (UINT i=3840*2160; i<src.size(); i+=2) { src[i]=49; src[i+1]=205; }
+    assert(writer.Publish(src.data(),src.data()+3840*2160,3840,3840));
+    for (UINT width : {3840u,1920u,1280u}) {
+        UINT height=width*9/16;
+        dst.assign((width+32)*height*3/2,0);
+        start = GetTickCount64();
+        for (int i=0;i<15;++i) {
+            assert(reader.Read(dst.data(), width+32, width, height));
+            assert(dst[0]==65 && dst[width]==0 && dst[(width+32)*height]==49);
+            assert(dst[dst.size()-33]==205 && dst.back()==0);
+        }
+        printf("4K -> %u padded NV12 output: %.1f ms per frame\n",width, (GetTickCount64()-start)/15.);
+    }
     puts("Frames OK");
 }

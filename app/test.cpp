@@ -56,11 +56,13 @@ static HRESULT FindDevice(ComPtr<IMFActivate>& matching) {
     return S_OK;
 }
 
-static HRESULT CheckOutput(IMFMediaSource* source, bool blue) {
+static HRESULT CheckOutput(IMFMediaSource* source, bool blue, bool uhd) {
     ComPtr<IMFSourceReader> reader;
     CHECK(MFCreateSourceReaderFromMediaSource(source, nullptr, &reader));
     const DWORD stream = MF_SOURCE_READER_FIRST_VIDEO_STREAM;
     bool selected = false;
+    const UINT w=uhd ? 3840 : 1920, h=uhd ? 2160 : 1080;
+    const UINT rate=uhd ? 30 : 60;
     for (DWORD i=0; i<128; ++i) {
         ComPtr<IMFMediaType> type;
         if (FAILED(reader->GetNativeMediaType(stream, i, &type))) break;
@@ -70,7 +72,7 @@ static HRESULT CheckOutput(IMFMediaSource* source, bool blue) {
         MFGetAttributeSize(type.Get(), MF_MT_FRAME_SIZE, &width, &height);
         MFGetAttributeRatio(type.Get(), MF_MT_FRAME_RATE, &fps, &scale);
         printf("Mode %ux%u %u/%u %08lX\n", width, height, fps, scale, subtype.Data1);
-        if (width==1920 && height==1080 && fps==60*scale && subtype==MFVideoFormat_NV12) {
+        if (width==w && height==h && fps==rate*scale && subtype==MFVideoFormat_NV12) {
             CHECK(reader->SetCurrentMediaType(stream, nullptr, type.Get()));
             selected = true;
             break;
@@ -90,8 +92,8 @@ static HRESULT CheckOutput(IMFMediaSource* source, bool blue) {
         BYTE* data = nullptr;
         DWORD bytes = 0;
         CHECK(buffer->Lock(&data,nullptr,&bytes));
-        if (bytes < 1920*1620) {buffer->Unlock(); return MF_E_BUFFERTOOSMALL;}
-        int y = data[540*1920+960], u = data[1350*1920+960], v = data[1350*1920+961];
+        if (bytes < w*h*3/2) {buffer->Unlock(); return MF_E_BUFFERTOOSMALL;}
+        int y = data[h/2*w+w/2], u = data[h*5/4*w+w/2], v = data[h*5/4*w+w/2+1];
         CHECK(buffer->Unlock());
         if (i%30==0 || good==1) printf("Frame %u: YUV %d %d %d\n", i, y,u,v);
         if (abs(y-(blue?32:63))>5 || abs(u-(blue?240:102))>5 || abs(v-(blue?118:240))>5) {
@@ -107,7 +109,7 @@ static HRESULT CheckOutput(IMFMediaSource* source, bool blue) {
     return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
 }
 
-static HRESULT CheckDevice(bool blue) {
+static HRESULT CheckDevice(bool blue,bool uhd) {
     ComPtr<IMFActivate> device;
     for (int i=0; i<30 && !device; ++i) {
         CHECK(FindDevice(device));
@@ -117,7 +119,7 @@ static HRESULT CheckDevice(bool blue) {
     puts("ScreenCam enumerated, opening source");
     ComPtr<IMFMediaSource> source;
     CHECK(device->ActivateObject(IID_PPV_ARGS(&source)));
-    auto hr = CheckOutput(source.Get(), blue);
+    auto hr = CheckOutput(source.Get(), blue,uhd);
     device->ShutdownObject();
     return hr;
 }
@@ -127,15 +129,15 @@ static HRESULT Run(HWND window) {
     ComPtr<IMFActivate> existing;
     CHECK(FindDevice(existing));
     if (existing) return HRESULT_FROM_WIN32(ERROR_BUSY);
-    for (int i=0; i<2; ++i) {
-        color = i ? RGB(0,0,255) : RGB(255,0,0);
+    for (int i=0; i<3; ++i) {
+        color = i==1 ? RGB(0,0,255) : RGB(255,0,0);
         InvalidateRect(window, nullptr, TRUE);
         UpdateWindow(window);
         printf("Starting session %d\n",i+1);
-        CHECK(engine.Start(window, nullptr, window, failureMessage));
+        CHECK(engine.Start(window, nullptr, window, failureMessage,i==1));
         auto test = std::async(std::launch::async, [i]() -> HRESULT {
             CHECK(CoInitializeEx(nullptr,COINIT_MULTITHREADED));
-            HRESULT hr = CheckDevice(i!=0);
+            HRESULT hr = CheckDevice(i==1,i==1);
             CoUninitialize();
             return hr;
         });
